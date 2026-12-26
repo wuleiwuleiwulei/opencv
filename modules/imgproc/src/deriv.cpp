@@ -43,6 +43,10 @@
 #include "precomp.hpp"
 #include "opencl_kernels_imgproc.hpp"
 
+#if CV_NEON && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "filter.hpp"
 
 /****************************************************************************************\
@@ -607,6 +611,41 @@ static bool ipp_Laplacian(InputArray _src, OutputArray _dst, int ksize, double s
 #endif
 
 
+#if CV_NEON && defined(__aarch64__)
+static inline void storeLaplacian4(double* out, int32x4_t v)
+{
+    vst1q_f64(out, vcvtq_f64_s64(vmovl_s32(vget_low_s32(v))));
+    vst1q_f64(out + 2, vcvtq_f64_s64(vmovl_high_s32(v)));
+}
+
+// Four-neighbour Laplacian with BORDER_REFLECT_101. The response fits in [-1020, 1020].
+static void laplacian8u64fNeon(const cv::Mat& src, cv::Mat& dst)
+{
+    const int w = src.cols, h = src.rows;
+    for (int y = 0; y < h; ++y)
+    {
+        const uchar* above = src.ptr<uchar>(y ? y - 1 : 1);
+        const uchar* row = src.ptr<uchar>(y);
+        const uchar* below = src.ptr<uchar>(y + 1 < h ? y + 1 : h - 2);
+        double* out = dst.ptr<double>(y);
+        out[0] = above[0] + below[0] + 2 * row[1] - 4 * row[0];
+        int x = 1;
+        for (; x <= w - 9; x += 8)
+        {
+            uint16x8_t sum = vaddl_u8(vld1_u8(above + x), vld1_u8(below + x));
+            sum = vaddq_u16(sum, vaddl_u8(vld1_u8(row + x - 1), vld1_u8(row + x + 1)));
+            const uint16x8_t center = vshll_n_u8(vld1_u8(row + x), 2);
+            const int16x8_t diff = vreinterpretq_s16_u16(vsubq_u16(sum, center));
+            storeLaplacian4(out + x, vmovl_s16(vget_low_s16(diff)));
+            storeLaplacian4(out + x + 4, vmovl_high_s16(diff));
+        }
+        for (; x < w - 1; ++x)
+            out[x] = above[x] + below[x] + row[x - 1] + row[x + 1] - 4 * row[x];
+        out[w - 1] = above[w - 1] + below[w - 1] + 2 * row[w - 2] - 4 * row[w - 1];
+    }
+}
+#endif
+
 void cv::Laplacian( InputArray _src, OutputArray _dst, int ddepth, int ksize,
                     double scale, double delta, int borderType )
 {
@@ -670,6 +709,17 @@ void cv::Laplacian( InputArray _src, OutputArray _dst, int ddepth, int ksize,
                 sdepth, ddepth, cn,
                 ksize, borderType & ~BORDER_ISOLATED,
                 (uint8_t)0);
+
+#if CV_NEON && defined(__aarch64__)
+        if (ksize == 1 && stype == CV_8UC1 && ddepth == CV_64F && scale == 1 && delta == 0 &&
+            borderType == BORDER_DEFAULT && src.dims == 2 && _src.isMat() && _dst.isMat() &&
+            !src.isSubmatrix() && src.cols >= 16 && src.rows >= 2 &&
+            src.data != dst.data && useOptimized())
+        {
+            laplacian8u64fNeon(src, dst);
+            return;
+        }
+#endif
 
         filter2D( _src, _dst, ddepth, kernel, Point(-1, -1), delta, borderType );
     }

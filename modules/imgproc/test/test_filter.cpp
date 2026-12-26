@@ -1249,6 +1249,34 @@ TEST(Imgproc_Pyrdown, issue_12961)
 }
 
 
+TEST(Imgproc_Laplacian, gray8u_to_64f)
+{
+    const Mat kernel = Mat_<double>({3, 3}, {0, 1, 0, 1, -4, 1, 0, 1, 0});
+    RNG rng(12345);
+    for (Size size : {Size(17, 1), Size(16, 2), Size(18, 5), Size(43, 17), Size(129, 65)})
+    {
+        SCOPED_TRACE(cv::format("%dx%d", size.width, size.height));
+        Mat src(size, CV_8UC1);
+        rng.fill(src, RNG::UNIFORM, 0, 256);
+        if (src.rows >= 2)
+        {
+            src.at<uchar>(0, 8) = src.at<uchar>(1, 9) = src.at<uchar>(0, 10) = 255;
+            src.at<uchar>(0, 9) = src.at<uchar>(1, 10) = src.at<uchar>(0, 11) = 0;
+        }
+        Mat storage(size.height, size.width + 3, CV_64F);
+        Mat dst = storage(Rect(1, 0, size.width, size.height));
+        Mat expected;
+        filter2D(src, expected, CV_64F, kernel);
+        Laplacian(src, dst, CV_64F);
+        EXPECT_EQ(0.0, cv::norm(dst, expected, NORM_INF));
+
+        Mat roi = src.colRange(1, src.cols - 1);
+        filter2D(roi, expected, CV_64F, kernel);
+        Laplacian(roi, dst, CV_64F);
+        EXPECT_EQ(0.0, cv::norm(dst, expected, NORM_INF));
+    }
+}
+
 typedef testing::TestWithParam<tuple<perf::MatDepth, int> > Imgproc_Laplacian_KernelType;
 
 // the 3x3 kernel used to be created with the source depth and filled with 9 doubles
