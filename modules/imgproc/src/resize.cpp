@@ -3484,6 +3484,111 @@ private:
     int iscale_x, iscale_y;
 };
 
+#if CV_NEON && defined(__aarch64__)
+static inline float32x4_t areaAccumulate(float32x4_t acc, uint16x4_t v, float weight)
+{
+    return vfmaq_n_f32(acc, vcvtq_f32_u32(vmovl_u16(v)), weight);
+}
+
+static inline float32x4_t areaBlock(float32x4_t acc, const uchar* const* row,
+                                    int x, const DecimateAlpha* weights)
+{
+    // Four 8-byte loads, rearranged as eight columns of four pixels.
+    const uint8x16x2_t v = {{
+        vcombine_u8(vld1_u8(row[0] + x), vld1_u8(row[1] + x)),
+        vcombine_u8(vld1_u8(row[2] + x), vld1_u8(row[3] + x))
+    }};
+    const uint8x16_t lo = {0,8,16,24,1,9,17,25,2,10,18,26,3,11,19,27};
+    const uint8x16_t a = vqtbl2q_u8(v, lo);
+    const uint8x16_t b = vqtbl2q_u8(v, vaddq_u8(lo, vdupq_n_u8(4)));
+    const uint16x8_t c01 = vmovl_u8(vget_low_u8(a));
+    const uint16x8_t c23 = vmovl_high_u8(a);
+    const uint16x8_t c45 = vmovl_u8(vget_low_u8(b));
+    const uint16x8_t c67 = vmovl_high_u8(b);
+    acc = areaAccumulate(acc, vget_low_u16(c01), weights[0].alpha);
+    acc = areaAccumulate(acc, vget_high_u16(c01), weights[1].alpha);
+    acc = areaAccumulate(acc, vget_low_u16(c23), weights[2].alpha);
+    acc = areaAccumulate(acc, vget_high_u16(c23), weights[3].alpha);
+    acc = areaAccumulate(acc, vget_low_u16(c45), weights[4].alpha);
+    acc = areaAccumulate(acc, vget_high_u16(c45), weights[5].alpha);
+    acc = areaAccumulate(acc, vget_low_u16(c67), weights[6].alpha);
+    acc = areaAccumulate(acc, vget_high_u16(c67), weights[7].alpha);
+    return acc;
+}
+
+// Evaluate eight source rows together while preserving the tap order of the generic FMA loop.
+// Use the kernel's coefficient tables so that caller-supplied scale factors are respected.
+static bool resizeArea8x8Neon(const Mat& src, Mat& dst, const DecimateAlpha* xt, int nx,
+                              const DecimateAlpha* yt, const int* tabofs, const Range& range)
+{
+    if (dst.cols != 8 || dst.rows != 8 || src.type() != CV_8UC1 ||
+        src.cols < 64 || src.rows < 16 || src.cols > 65535 || src.rows > 65535 ||
+        src.data == dst.data || range.empty())
+        return false;
+
+    const int first = tabofs[range.start], ny = tabofs[range.end];
+    int begin[9] = {};
+    for (int k = 0; k < nx; ++k)
+    {
+        if (k == 0 || xt[k].di != xt[k - 1].di)
+            begin[xt[k].di] = k;
+        else if (xt[k].si != xt[k - 1].si + 1)
+            return false;  // block loads require contiguous taps within each cell
+    }
+    begin[8] = nx;
+    for (int d = 0; d < 8; ++d)
+        if (begin[d + 1] <= begin[d])
+            return false;
+
+    float sum[8] = {};
+    for (int j = first; j < ny; j += 8)
+    {
+        const int n = std::min(8, ny - j);
+        const uchar* rows[8];
+        for (int i = 0; i < 8; ++i)
+            rows[i] = src.ptr<uchar>(yt[j + std::min(i, n - 1)].si);
+        float buf[8][8];
+        for (int d = 0; d < 8; ++d)
+        {
+            float32x4_t s0 = vdupq_n_f32(0);
+            float32x4_t s1 = vdupq_n_f32(0);
+            int k = begin[d];
+            for (; k + 8 <= begin[d + 1]; k += 8)
+            {
+                s0 = areaBlock(s0, rows, xt[k].si, xt + k);
+                s1 = areaBlock(s1, rows + 4, xt[k].si, xt + k);
+            }
+            for (; k < begin[d + 1]; ++k)
+            {
+                const int x = xt[k].si;
+                const uint16x8_t col = {rows[0][x], rows[1][x], rows[2][x], rows[3][x],
+                                        rows[4][x], rows[5][x], rows[6][x], rows[7][x]};
+                s0 = areaAccumulate(s0, vget_low_u16(col), xt[k].alpha);
+                s1 = areaAccumulate(s1, vget_high_u16(col), xt[k].alpha);
+            }
+            float tmp[8];
+            vst1q_f32(tmp, s0);
+            vst1q_f32(tmp + 4, s1);
+            for (int i = 0; i < 8; ++i)
+                buf[i][d] = tmp[i];
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            const int t = j + i;
+            if (t > first && yt[t].di != yt[t - 1].di)
+            {
+                inter_area::saturate_store(sum, 8, dst.ptr<uchar>(yt[t - 1].di));
+                inter_area::mul(buf[i], 8, yt[t].alpha, sum);
+            }
+            else
+                inter_area::muladd(buf[i], 8, yt[t].alpha, sum);
+        }
+    }
+    inter_area::saturate_store(sum, 8, dst.ptr<uchar>(range.end - 1));
+    return true;
+}
+#endif
+
 // INTER_AREA at a non-integer decimation factor.
 class AreaKernel CV_FINAL : public ResizeKernel
 {
@@ -3528,6 +3633,10 @@ public:
 protected:
     void apply(const Mat& src, Mat& dst, const Range& rows) const CV_OVERRIDE
     {
+#if CV_NEON && defined(__aarch64__)
+        if (xplan.ntaps && resizeArea8x8Neon(src, dst, xtab, xtab_size, ytab, tabofs, rows))
+            return;
+#endif
         func(src, dst, xtab, xtab_size, ytab, ytab_size, tabofs, xplan, rows);
     }
 

@@ -837,6 +837,29 @@ void resizeArea(const cv::Mat & src, cv::Mat & dst)
     }
 }
 
+TEST(Resize, Area_gray_thumbnail)
+{
+    RNG rng(12345);
+    for (Size size : {Size(64, 17), Size(73, 31), Size(129, 65), Size(511, 337)})
+    {
+        SCOPED_TRACE(cv::format("%dx%d", size.width, size.height));
+        Mat storage(size.height, size.width + 7, CV_8UC1);
+        Mat src = storage(Rect(3, 0, size.width, size.height));
+        rng.fill(src, RNG::UNIFORM, 0, 256);
+        Mat dstStorage(8, 11, CV_8UC1, Scalar(0));
+        Mat dst = dstStorage(Rect(1, 0, 8, 8));
+        Mat src32, expected, actual;
+        src.convertTo(src32, CV_32F);
+        resize(src32, expected, dst.size(), 0, 0, INTER_AREA);
+        resize(src, dst, dst.size(), 0, 0, INTER_AREA);
+        dst.convertTo(actual, CV_32F);
+        // Allow rounding to the nearest byte and small floating-point accumulation errors.
+        EXPECT_LE(cv::norm(actual, expected, NORM_INF), 0.501);
+        EXPECT_EQ(0, countNonZero(dstStorage.col(0)));
+        EXPECT_EQ(0, countNonZero(dstStorage.col(9)));
+    }
+}
+
 TEST(Resize, Area_fractional_shared_rows)
 {
     Mat storage(5, 7, CV_8UC3);
